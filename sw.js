@@ -1,5 +1,5 @@
 /* Permite abrir la app sin internet. Los datos no pasan por aquí. */
-const C = 'ordenes-v5', PROPIOS = ['./', 'motor.js', 'google-codigo.txt', 'manifest.webmanifest', 'icono-192.png', 'icono-512.png'];
+const C = 'ordenes-v6', PROPIOS = ['./', 'motor.js', 'google-codigo.txt', 'manifest.webmanifest', 'icono-192.png', 'icono-512.png'];
 const cdn = 'https://cdnjs.cloudflare.com/ajax/libs/', AJENOS = [cdn + 'xlsx/0.18.5/xlsx.full.min.js', cdn + 'jszip/3.10.1/jszip.min.js', cdn + 'jspdf/2.5.1/jspdf.umd.min.js', cdn + 'qrcodejs/1.0.0/qrcode.min.js', 'https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Sora:wght@600;700&display=swap'];
 const SITIOS = ['https://cdnjs.cloudflare.com', 'https://fonts.googleapis.com', 'https://fonts.gstatic.com'];
 self.addEventListener('install', e => e.waitUntil((async () => { const c = await caches.open(C); await c.addAll(PROPIOS); await Promise.allSettled(AJENOS.map(u => c.add(u))); self.skipWaiting(); })()));
