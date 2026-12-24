@@ -1,0 +1,130 @@
+/* Puente de "Control de órdenes de servicio" con tu Google Drive y tu Google Calendar.
+   Vive en tu cuenta de Google. Solo responde a quien tenga la clave de abajo: no la compartas. */
+const CLAVE = '__CLAVE__';
+const VERSION = 1;
+const CARPETA = 'Control de órdenes - datos';
+const ARCHIVO = 'control-ordenes-datos.json';
+
+function doGet() {
+  return ContentService.createTextOutput('El puente funciona. Copia la dirección de esta página y pégala en tu app.');
+}
+
+function doPost(e) {
+  let r;
+  try {
+    const p = JSON.parse(e.postData.contents);
+    if (CLAVE.length < 32 || p.clave !== CLAVE) r = { error: 'clave' };
+    else if (p.op === 'hola') r = { version: VERSION, calendario: typeof Calendar !== 'undefined' };
+    else if (p.op === 'sinc') r = sincroniza_(p);
+    else if (p.op === 'cal') r = calendario_(p);
+    else r = { error: 'operacion' };
+  } catch (x) {
+    r = { error: 'google', detalle: String((x && x.message) || x).slice(0, 300) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(r)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ---------- datos en Google Drive ---------- */
+function carpeta_() {
+  const it = DriveApp.getFoldersByName(CARPETA);
+  while (it.hasNext()) { const c = it.next(); if (!c.isTrashed()) return c; }
+  return DriveApp.createFolder(CARPETA);
+}
+
+function abre_(P) {
+  const id = P.getProperty('archivo');
+  let f = null;
+  if (id) { f = DriveApp.getFileById(id); if (f.isTrashed()) f.setTrashed(false); }
+  else {
+    const it = DriveApp.getFilesByName(ARCHIVO);
+    while (it.hasNext() && !f) { const x = it.next(); if (!x.isTrashed()) f = x; }
+    if (!f) f = carpeta_().createFile(ARCHIVO, JSON.stringify({ app: 'ordenes-arl-datos', id: Utilities.getUuid(), rev: 0, d: {} }), 'application/json');
+    P.setProperty('archivo', f.getId());
+  }
+  const S = JSON.parse(f.getBlob().getDataAsString('UTF-8'));
+  if (S.app !== 'ordenes-arl-datos') throw new Error('El archivo de datos en Drive no es de esta app.');
+  return { f: f, S: S };
+}
+
+function sincroniza_(p) {
+  const L = LockService.getScriptLock();
+  L.waitLock(25000);
+  try {
+    const P = PropertiesService.getScriptProperties(), cambios = p.cambios || [];
+    if (!cambios.length && p.id && p.id === P.getProperty('id') && String(p.desde) === P.getProperty('rev')) return { id: p.id, rev: p.desde, ok: {}, d: {} };
+    const A = abre_(P), S = A.S;
+    if (p.id && p.id !== S.id) return { otra: true, id: S.id };
+    const ok = {}, d = {};
+    if (cambios.length) copia_(P, S);
+    cambios.forEach(function (c) {
+      const x = S.d[c.k], r = x ? x.r : 0;
+      if (r !== c.b) { d[c.k] = x || { v: null, r: 0 }; return; }
+      S.d[c.k] = { v: c.v, r: ++S.rev };
+      ok[c.k] = S.rev;
+    });
+    if (Object.keys(ok).length) { P.setProperty('rev', ''); A.f.setContent(JSON.stringify(S)); }
+    P.setProperties({ rev: String(S.rev), id: S.id });
+    Object.keys(S.d).forEach(function (k) { if (S.d[k].r > p.desde && !ok[k]) d[k] = S.d[k]; });
+    return { id: S.id, rev: S.rev, ok: ok, d: d };
+  } finally { L.releaseLock(); }
+}
+
+/* una copia por día, tomada antes del primer cambio; se conservan 60 días */
+function copia_(P, S) {
+  const hoy = Utilities.formatDate(new Date(), 'America/Bogota', 'yyyy-MM-dd');
+  if (P.getProperty('copia') === hoy) return;
+  const b = { app: 'ordenes-arl', v: 1, fecha: hoy, ordenes: {}, empresas: {}, cuentas: {}, config: {} };
+  let n = 0;
+  Object.keys(S.d).forEach(function (k) { const i = k.indexOf('/'), c = k.slice(0, i); if (S.d[k].v && b[c]) { b[c][k.slice(i + 1)] = S.d[k].v; n++; } });
+  if (!n) return;
+  const C = carpeta_(), it = C.getFoldersByName('Copias'), D = it.hasNext() ? it.next() : C.createFolder('Copias');
+  D.createFile('Copia_ordenes_' + hoy + '.json', JSON.stringify(b), 'application/json');
+  P.setProperty('copia', hoy);
+  const lim = Date.now() - 60 * 864e5, fs = D.getFiles();
+  while (fs.hasNext()) { const f = fs.next(); if (f.getName().indexOf('Copia_ordenes_') === 0 && f.getDateCreated().getTime() < lim) f.setTrashed(true); }
+}
+
+/* ---------- Google Calendar ---------- */
+function calendario_(p) {
+  if (typeof Calendar === 'undefined') return { error: 'servicio' };
+  const v = p.v || {}, CAL = 'primary', E = Calendar.Events;
+  if (p.que === 'list_events') {
+    const o = { timeMin: v.startTime, timeMax: v.endTime, timeZone: v.timeZone, maxResults: v.pageSize || 250, singleEvents: true, orderBy: 'startTime' };
+    if (v.pageToken) o.pageToken = v.pageToken;
+    const r = E.list(CAL, o);
+    return { events: r.items || [], nextPageToken: r.nextPageToken || null };
+  }
+  if (p.que === 'delete_event') {
+    try { E.remove(CAL, v.eventId, { sendUpdates: 'all' }); }
+    catch (x) { if (!/not found|deleted|404|410|no se encontr/i.test(String(x.message || x))) throw x; }
+    return { id: v.eventId };
+  }
+  if (p.que === 'respond_to_event') {
+    const e = E.get(CAL, v.eventId), a = e.attendees || [], yo = a.filter(function (x) { return x.self; })[0];
+    if (!yo) throw new Error('No apareces como invitado en esta cita.');
+    yo.responseStatus = v.responseStatus;
+    return E.patch({ attendees: a }, CAL, v.eventId, { sendUpdates: 'all' });
+  }
+  const o = {}, x = {};
+  if (v.summary != null) o.summary = v.summary;
+  if (v.description != null) o.description = v.description;
+  if (v.location != null) o.location = v.location;
+  if (v.startTime) o.start = { dateTime: v.startTime, timeZone: v.timeZone };
+  if (v.endTime) o.end = { dateTime: v.endTime, timeZone: v.timeZone };
+  if (v.addGoogleMeetUrl) { o.conferenceData = { createRequest: { requestId: Utilities.getUuid(), conferenceSolutionKey: { type: 'hangoutsMeet' } } }; x.conferenceDataVersion = 1; }
+  if (p.que === 'create_event') {
+    if (v.attendees && v.attendees.length) { o.attendees = v.attendees.map(function (m) { return { email: m }; }); x.sendUpdates = 'all'; }
+    return E.insert(o, CAL, x);
+  }
+  if (p.que === 'update_event') {
+    const a = E.get(CAL, v.eventId).attendees || [], mas = v.addedAttendees || [], quit = v.removedAttendeeEmails || [];
+    if (a.length || mas.length) x.sendUpdates = 'all';
+    if (mas.length || quit.length) {
+      const b = a.filter(function (y) { return quit.indexOf(y.email) < 0; });
+      mas.forEach(function (m) { if (!b.some(function (y) { return y.email === m; })) b.push({ email: m }); });
+      o.attendees = b;
+    }
+    return E.patch(o, CAL, v.eventId, x);
+  }
+  return { error: 'operacion' };
+}
